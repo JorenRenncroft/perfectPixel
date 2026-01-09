@@ -14,12 +14,6 @@ def compute_fft_magnitude(gray_image):
     mag = (mag - mn) / (mx - mn)
     return mag
 
-def compute_gradient_magnitude(gray_image):
-    gradient_x = cv2.Sobel(gray_image, cv2.CV_32F, 1, 0, ksize=3)
-    gradient_y = cv2.Sobel(gray_image, cv2.CV_32F, 0, 1, ksize=3)
-    gradient_magnitude = cv2.magnitude(gradient_x, gradient_y)
-    return gradient_magnitude
-
 def smooth_1d(v, k = 17):
     """Simple 1D smoothing with a Gaussian-like kernel (no scipy)."""
     k = int(k)
@@ -34,7 +28,7 @@ def smooth_1d(v, k = 17):
     vv = np.convolve(v, ker, mode="same")
     return vv
 
-def detect_peak(proj, rel_thr=0.35, min_dist=6):
+def detect_peak(proj, peak_width = 6, rel_thr=0.35, min_dist=6):
     print("Detecting peaks...")
     center = len(proj) // 2
 
@@ -43,8 +37,6 @@ def detect_peak(proj, rel_thr=0.35, min_dist=6):
         return None
 
     thr = mx * float(rel_thr)
-
-    peak_width = 8  # to enforce local max over this width
     
     candidates = []
     for i in range(1, len(proj) - 1):
@@ -99,43 +91,16 @@ def detect_peak(proj, rel_thr=0.35, min_dist=6):
 
     return abs(peak_right - peak_left)/2
 
-def resize_by_center_sampling(image, out_w, out_h, offset, random_offset = False):
-    H, W = image.shape[:2]
-    pixel_size_x = W / out_w
-    pixel_size_y = H / out_h
-    offset_x, offset_y = offset
-    # use a random bias to avoid sampling artifacts
-    if random_offset:
-        offset_x += (np.random.rand() * 0.2 + 0.4) * pixel_size_x
-        offset_y += (np.random.rand() * 0.2 + 0.4) * pixel_size_y
-    else:
-        offset_x += 0.5 * pixel_size_x
-        offset_y += 0.5 * pixel_size_y
-
-    xs = np.arange(out_w) * pixel_size_x + offset_x
-    ys = np.arange(out_h) * pixel_size_y + offset_y
-
-    xi = np.rint(xs).astype(np.int32)
-    yi = np.rint(ys).astype(np.int32)
-
-    xi = np.clip(xi, 0, W - 1)
-    yi = np.clip(yi, 0, H - 1)
-
-    if image.ndim == 2:
-        return image[yi[:, None], xi[None, :]]
-    else:
-        return image[yi[:, None], xi[None, :], :]
-
 def find_best_grid(origin, range_val_min, range_val_max, grad_mag, thr = 0):
-    best = origin
+    best = round(origin)
     peaks = []
     mx = np.max(grad_mag)
     if mx < 1e-6:
         return best
     rel_thr = mx * thr
-    for i in range(-int(range_val_min + 0.5), int(range_val_max + 0.5)+1):
-        candidate = int(origin + i)
-        if candidate <= 0 or candidate >= len(grad_mag):
+    for i in range(-round(range_val_min), round(range_val_max)+1):
+        candidate = round(origin + i)
+        if candidate <= 0 or candidate >= len(grad_mag) - 1:
             continue
         if grad_mag[candidate] > grad_mag[candidate -1] and grad_mag[candidate] > grad_mag[candidate +1] and grad_mag[candidate] >= rel_thr:
             peaks.append((grad_mag[candidate], candidate))
@@ -151,13 +116,13 @@ def sample_center(image, x_coords, y_coords):
     x = np.asarray(x_coords)
     y = np.asarray(y_coords)
 
-    centers_x = ((x[1:] + x[:-1]) * 0.5).astype(np.int32)
-    centers_y = ((y[1:] + y[:-1]) * 0.5).astype(np.int32)
+    centers_x = np.clip((x[1:] + x[:-1]) * 0.5, 0, image.shape[1] - 1).astype(np.int32)
+    centers_y = np.clip((y[1:] + y[:-1]) * 0.5, 0, image.shape[0] - 1).astype(np.int32)
 
     scaled_image = image[centers_y[:, None], centers_x[None, :]]
     return scaled_image
 
-def sample_majority(image, x_coords, y_coords, max_samples=256, iters=6, seed=0):
+def sample_majority(image, x_coords, y_coords, max_samples=128, iters=6, seed=42):
     rng = np.random.default_rng(seed)
 
     img = image.astype(np.float32) if image.dtype != np.float32 else image
@@ -190,7 +155,6 @@ def sample_majority(image, x_coords, y_coords, max_samples=256, iters=6, seed=0)
             if n > max_samples:
                 cell = cell[rng.integers(0, n, size=max_samples)]
 
-            # k=2 init：取第一个点 + 最远点（稳定）
             c0 = cell[0]
             c1 = cell[np.argmax(((cell - c0) ** 2).sum(1))]
 
@@ -208,7 +172,7 @@ def sample_majority(image, x_coords, y_coords, max_samples=256, iters=6, seed=0)
         return np.clip(np.rint(out), 0, 255).astype(np.uint8)
     return out
 
-def refine_grids(image, grid_x, grid_y):
+def refine_grids(image, grid_x, grid_y, refine_intensity=0.25):
     H, W = image.shape[:2]
     x_coords = []
     y_coords = []
@@ -225,31 +189,61 @@ def refine_grids(image, grid_x, grid_y):
 
     # refine grid lines based on gradient magnitude from center
     x = find_best_grid(W / 2, cell_w, cell_w, grad_x_sum)
-    while(x < W):
-        x = find_best_grid(x, cell_w / 4, cell_w / 4, grad_x_sum)
+    while(x < W + cell_w/2):
+        x = find_best_grid(x, cell_w * refine_intensity, cell_w * refine_intensity, grad_x_sum)
         x_coords.append(x)
+        # print(x)
         x += cell_w
     x = find_best_grid(W / 2, cell_w, cell_w, grad_x_sum) - cell_w
-    while(x > 0):
-        x = find_best_grid(x, cell_w / 4, cell_w / 4, grad_x_sum)
+    while(x > -cell_w/2 and len(x_coords) <= W/cell_w):
+        x = find_best_grid(x, cell_w * refine_intensity, cell_w * refine_intensity, grad_x_sum)
         x_coords.append(x)
+        # print(x)
         x -= cell_w
 
     y = find_best_grid(H / 2, cell_h, cell_h, grad_y_sum)
-    while(y < H):
-        y = find_best_grid(y, cell_h / 4, cell_h / 4, grad_y_sum)   
+    while(y < H + cell_h/2):
+        y = find_best_grid(y, cell_h * refine_intensity, cell_h * refine_intensity, grad_y_sum)   
         y_coords.append(y)
         y += cell_h
     y = find_best_grid(H / 2, cell_h, cell_h, grad_y_sum) - cell_h
-    while(y > 0):
-        y = find_best_grid(y, cell_h / 4, cell_h / 4, grad_y_sum)   
+    while(y > -cell_h/2 and len(y_coords) <= H/cell_h):
+        y = find_best_grid(y, cell_h * refine_intensity, cell_h * refine_intensity, grad_y_sum)   
         y_coords.append(y)
         y -= cell_h
-
+    
     x_coords = sorted(x_coords)
     y_coords = sorted(y_coords)
-    
+
     return x_coords, y_coords
+
+def estimate_grid_fft(image, peak_width=6):
+    """Return (grid_w, grid_h) or None."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    H, W = gray.shape
+
+    mag = compute_fft_magnitude(gray)
+
+    band_row = W // 2
+    band_col = H // 2
+    row_sum = np.sum(mag[:, W//2 - band_row: W//2 + band_row], axis=1)
+    col_sum = np.sum(mag[H//2 - band_col: H//2 + band_col, :], axis=0)
+
+    row_sum = cv2.normalize(row_sum, None, 0, 1, cv2.NORM_MINMAX).flatten()
+    col_sum = cv2.normalize(col_sum, None, 0, 1, cv2.NORM_MINMAX).flatten()
+
+    row_sum = smooth_1d(row_sum, k=17)
+    col_sum = smooth_1d(col_sum, k=17)
+
+    scale_row = detect_peak(row_sum, peak_width)
+    scale_col = detect_peak(col_sum, peak_width)
+
+    if scale_row is None or scale_col is None or scale_col <= 0:
+        return None, None
+
+    grid_w = int(round(scale_col))
+    grid_h = int(round(scale_row))
+    return grid_w, grid_h
 
 def detect_pixel_size(image):
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
@@ -276,7 +270,6 @@ def detect_pixel_size(image):
     scale_row = detect_peak(row_sum)
     scale_col = detect_peak(col_sum)
     if scale_row is None or scale_col is None:
-        print("Cannot detect pixel size.")
         return None, None
 
     pixel_size_x = W / scale_col
@@ -284,65 +277,54 @@ def detect_pixel_size(image):
 
     return pixel_size_x, pixel_size_y
 
-def grid_layout(image, x_coords, y_coords):
+def grid_layout(image, x_coords, y_coords, scale_x, scale_y):
     import matplotlib.pyplot as plt
     plt.figure()
     plt.imshow(image)
-    plt.title("Scaled Image by Grid Sampling")
+    plt.title(f"Scaled Image by Grid Sampling({scale_x}x{scale_y})")
     for x in x_coords:
         plt.axvline(x=x, linewidth=0.6)
     for y in y_coords:
         plt.axhline(y=y, linewidth=0.6)
     plt.show()
 
-def get_perfect_pixel(image, sample_method="center", debug=False):
+def get_perfect_pixel(image, sample_method="center", grid_size = None, min_size = 3.0, peak_width = 6, refine_intensity = 0.25, fix_square = True, debug=False):
+    """
+    Args:
+        image: RGB Image
+        sample_method: "majority" or "center"
+        grid_size: Manually set grid size (grid_w, grid_h) to override auto-detection
+        min_size: Minimum pixel size to consider valid
+        peak_width: Minimum peak width for peak detection.
+        refine_intensity: Intensity for grid line refinement. Recommended range is [0, 0.5]. Given original estimated grid line at x, the refinement will search in [x * (1 - refine_intensity), x * (1 + refine_intensity)].
+        fix_square: Whether to enforce output to be square when detected image is almost square.
+        debug: Whether to show debug plots.
 
+    returns: 
+        refined_w, refined_h, scaled_image
+    """
     H, W = image.shape[:2]
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-
-    # Compute FFT
-    mag = compute_fft_magnitude(gray)
-
-    # Compute projections
-    band_row = W // 2
-    band_col = H // 2
-
-    row_sum = np.sum(mag[:, W//2 - band_row: W//2 + band_row], axis=1)
-    col_sum = np.sum(mag[H//2 - band_col: H//2 + band_col, :], axis=0)
-
-    row_sum = cv2.normalize(row_sum, None, 0, 1, cv2.NORM_MINMAX).flatten()
-    col_sum = cv2.normalize(col_sum, None, 0, 1, cv2.NORM_MINMAX).flatten()
-
-    # Smooth projections
-    row_sum = smooth_1d(row_sum, k=17)
-    col_sum = smooth_1d(col_sum, k=17)
-
-    # Detect peaks
-    scale_row = detect_peak(row_sum)
-    scale_col = detect_peak(col_sum)
-
-    if(scale_col == 0):
-        print("No pixel detected")
+    if grid_size is not None:
+        scale_col, scale_row = grid_size
+    else:
+        scale_col, scale_row = estimate_grid_fft(image, peak_width)
+        if scale_col is None or scale_row is None:
+            print("Failed to estimate grid size.")
+            return None, None, image
+        
+    pixel_size = min(W / scale_col, H / scale_row)
+    if(pixel_size <= min_size):
+        print("Detected grid size is too small: {:.2f} pixels".format(pixel_size))
         return None, None, image
-
-    pixel_size_x = W / scale_col
-    pixel_size_y = H / scale_row
-    pixel_size = min(pixel_size_x, pixel_size_y)
-    if(pixel_size <= 3.0):
-        print("Detected pixel size is too small.")
-        return None, None, image
-    print("Estimated pixel size: {:.2f} pixels".format(pixel_size))
+    print("Estimated grid size: {:.2f} pixels".format(pixel_size))
 
     size_x = int(round(scale_col))
     size_y = int(round(scale_row))
 
-    # scaled_image = resize_by_center_sampling(image, size_x, size_y, best_offset)
-
     # refine grid lines
-    x_coords, y_coords = refine_grids(image, size_x, size_y)
+    x_coords, y_coords = refine_grids(image, size_x, size_y, refine_intensity)
     refined_size_x = len(x_coords) - 1
     refined_size_y = len(y_coords) - 1
-    print(f"Refined grid size: ({refined_size_x}, {refined_size_y})")
 
     # sample by majority
     if sample_method == "majority":
@@ -352,8 +334,28 @@ def get_perfect_pixel(image, sample_method="center", debug=False):
     else:
         scaled_image = sample_center(image, x_coords, y_coords)
 
+    # fix square
+    if fix_square and abs(refined_size_x - refined_size_y) == 1:
+        # align to even sized square
+        if refined_size_x > refined_size_y:
+            if refined_size_x % 2 == 1:
+                # remove one column
+                scaled_image = scaled_image[:, :-1]
+            else:
+                # add one row by duplicating first row
+                scaled_image = np.concatenate([scaled_image[:1, :], scaled_image], axis=0)
+        else:
+            if refined_size_y % 2 == 1:
+                # remove one row
+                scaled_image = scaled_image[:-1, :]
+            else:
+                # add one col by duplicating first col
+                scaled_image = np.concatenate([scaled_image[:, :1], scaled_image], axis=1)
+    refined_size_y, refined_size_x = scaled_image.shape[:2]
+    print(f"Refined grid size: ({refined_size_x}, {refined_size_y})")
+
     # debug
     if debug:
-        grid_layout(image, x_coords, y_coords)
+        grid_layout(image, x_coords, y_coords, refined_size_x, refined_size_y)
 
     return refined_size_x, refined_size_y, scaled_image
